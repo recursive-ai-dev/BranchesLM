@@ -704,16 +704,16 @@ class SequentialReasoner(nn.Module):
         x: (batch, seq_len, d_model)
         """
         b, seq_len, d_model = x.shape
-
-        # Reshape to treat sequence dimension as batch for the GRU cell
-        h = x.reshape(b * seq_len, d_model)
-
-        # Iterative updates representing sequential reasoning steps
+        outputs = []
         for _ in range(self.num_steps):
-            h = self.gru_cell(h, h)
-
-        h = h.reshape(b, seq_len, d_model)
-        return self.reasoning_proj(h)
+            h = x.new_zeros(b, d_model)
+            step_out = []
+            for t in range(seq_len):
+                h = self.gru_cell(x[:, t, :], h)
+                step_out.append(h)
+            x = torch.stack(step_out, dim=1)
+            outputs = x
+        return self.reasoning_proj(outputs)
 
 # ==============================================================================
 # 9. PYTORCH CORE & TRAINING
