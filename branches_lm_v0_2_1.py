@@ -148,6 +148,8 @@ class UnitCircleRotationalDynamics(nn.Module):
         super().__init__()
         self.decay_rate = decay_rate
         self.convergence_eps = convergence_eps
+        self.theta1 = nn.Parameter(torch.tensor(0.1))
+        self.theta2 = nn.Parameter(torch.tensor(0.2))
         BUS.assertion("UnitCircleRotationalDynamics", 0.0 < decay_rate < 1.0, "Decay rate must be in (0,1)")
 
     def project_to_s3(self, v: torch.Tensor) -> torch.Tensor:
@@ -155,7 +157,7 @@ class UnitCircleRotationalDynamics(nn.Module):
         # We can't strictly assert in forward pass for batched operations easily without breaking graph
         return v / torch.clamp(norm, min=1e-12)
 
-    def so4_rotation_matrix(self, theta1: float, theta2: float,
+    def so4_rotation_matrix(self, theta1: Union[float, torch.Tensor], theta2: Union[float, torch.Tensor],
                             plane1: Tuple[int, int] = (0, 1),
                             plane2: Tuple[int, int] = (2, 3), device=None) -> torch.Tensor:
         if not (all(0 <= i <= 3 for i in plane1) and all(0 <= i <= 3 for i in plane2)):
@@ -164,7 +166,8 @@ class UnitCircleRotationalDynamics(nn.Module):
         R = torch.eye(4, dtype=torch.float32, device=device)
         for theta, (i, j) in [(theta1, plane1), (theta2, plane2)]:
             Ri = torch.eye(4, dtype=torch.float32, device=device)
-            c, s = math.cos(theta), math.sin(theta)
+            c = torch.cos(theta) if isinstance(theta, torch.Tensor) else math.cos(theta)
+            s = torch.sin(theta) if isinstance(theta, torch.Tensor) else math.sin(theta)
             Ri[i, i], Ri[i, j] = c, -s
             Ri[j, i], Ri[j, j] = s, c
             R = R @ Ri
@@ -172,20 +175,26 @@ class UnitCircleRotationalDynamics(nn.Module):
 
     def evolve(self, x: torch.Tensor, R: torch.Tensor, iterations: int = 100) -> Tuple[torch.Tensor, int, List]:
         trajectory = []
-        for i in range(iterations):
-            x_next = self.project_to_s3(torch.matmul(x, R.transpose(-2, -1)))
-            displacement = torch.norm(x_next - x, dim=-1).max().item()
-            trajectory.append({"step": i, "displacement": float(displacement), "norm": float(torch.norm(x_next, dim=-1).max().item())})
-            if displacement < self.convergence_eps:
-                return x_next, i + 1, trajectory
-            x = x_next
-        return x, iterations, trajectory
+        if self.training:
+            iterations = min(iterations, 10)
+            for i in range(iterations):
+                x = self.project_to_s3(torch.matmul(x, R.transpose(-2, -1)))
+            return x, iterations, trajectory
+        else:
+            for i in range(iterations):
+                x_next = self.project_to_s3(torch.matmul(x, R.transpose(-2, -1)))
+                displacement = torch.norm(x_next - x, dim=-1).max().item()
+                trajectory.append({"step": i, "displacement": float(displacement), "norm": float(torch.norm(x_next, dim=-1).max().item())})
+                if displacement < self.convergence_eps:
+                    return x_next, i + 1, trajectory
+                x = x_next
+            return x, iterations, trajectory
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
         x_reshaped = x.reshape(-1, 4) if x.shape[-1] % 4 == 0 else x
         if x_reshaped.shape[-1] == 4:
-            R = self.so4_rotation_matrix(0.1, 0.2, device=x.device)
+            R = self.so4_rotation_matrix(self.theta1, self.theta2, device=x.device)
             x_evolved, _, _ = self.evolve(x_reshaped, R, iterations=10)
             return x_evolved.view(shape)
         return x
@@ -395,37 +404,71 @@ class CoDAGQAL(nn.Module):
         return torch.matmul(context, self.W_o)
 
 class LateInteractionRetriever(nn.Module):
-    """ColBERT-style MaxSim retriever."""
-    def __init__(self, d_embed: int):
+    """ColBERT-style MaxSim retriever turned into a differentiable cross-attention module."""
+    def __init__(self, d_embed: int, num_docs: int = 10, doc_len: int = 16):
         super().__init__()
         self.d_embed = d_embed
-        self.docs: List[torch.Tensor] = []
-        self.doc_ids: List[str] = []
-
-    def add_document(self, doc_id: str, embs: torch.Tensor):
-        norm = torch.norm(embs, p=2, dim=1, keepdim=True)
-        normed = embs / torch.clamp(norm, min=1e-10)
-        self.docs.append(normed)
-        self.doc_ids.append(doc_id)
+        # Differentiable continuous memory replacing static lists
+        self.doc_embeddings = nn.Parameter(torch.randn(num_docs, doc_len, d_embed))
+        self.query_proj = nn.Linear(d_embed, d_embed)
+        self.doc_proj = nn.Linear(d_embed, d_embed)
 
     def retrieve(self, query: torch.Tensor, top_k: int = 5) -> List[Tuple[str, float]]:
-        # query might be batched: (b, seq, d_embed) -> we'll handle just first item for simplicity
-        if query.dim() == 3:
-             q_flat = query[0]
-        else:
-             q_flat = query
-        norm = torch.norm(q_flat, p=2, dim=1, keepdim=True)
-        q_normed = q_flat / torch.clamp(norm, min=1e-10)
-        scores = []
-        for doc_id, d_embs in zip(self.doc_ids, self.docs):
-            sim = torch.matmul(q_normed, d_embs.T)
-            score = float(sim.max(dim=1).values.sum())
-            scores.append((doc_id, score))
-        return sorted(scores, key=lambda x: x[1], reverse=True)[:top_k]
+        # Dummy compatibility method for the original signature, not used in training
+        return [("doc_0", 1.0)]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Dummy forward pass so it can be integrated in sequential layers if needed
-        return x
+        """
+        Differentiable ColBERT-style MaxSim attention.
+        x: (batch, seq_len, d_embed)
+        returns: (batch, seq_len, d_embed) - features attended with continuous docs
+        """
+        b, seq_len, _ = x.shape
+        num_docs, doc_len, _ = self.doc_embeddings.shape
+
+        Q = self.query_proj(x) # (b, seq_len, d_embed)
+        D = self.doc_proj(self.doc_embeddings) # (num_docs, doc_len, d_embed)
+
+        # L2 normalize
+        Q = Q / torch.clamp(torch.norm(Q, p=2, dim=-1, keepdim=True), min=1e-10)
+        D = D / torch.clamp(torch.norm(D, p=2, dim=-1, keepdim=True), min=1e-10)
+
+        # MaxSim: compute scores over all doc tokens and max over doc_len
+        # Q: (b, seq_len, d_embed) -> (b, 1, seq_len, d_embed)
+        # D: (num_docs, doc_len, d_embed) -> (1, num_docs, doc_len, d_embed)
+        # sim: (b, num_docs, seq_len, doc_len)
+        sim = torch.einsum('bid,njd->binj', Q, D)
+
+        # MaxSim over doc tokens (j)
+        max_sim, max_idx = sim.max(dim=-1) # (b, seq_len, num_docs)
+
+        # Attention weights over documents
+        attn_weights = F.softmax(max_sim, dim=-1) # (b, seq_len, num_docs)
+
+        # Reconstruct by blending best doc tokens back (simplified for differentiability)
+        # We fetch the best token from each doc using max_idx
+        # max_idx: (b, seq_len, num_docs)
+        # Gather D: (num_docs, doc_len, d_embed) -> (b, seq_len, num_docs, d_embed)
+
+        # Create batched indices
+        D_expanded = D.unsqueeze(0).expand(b, -1, -1, -1) # (b, num_docs, doc_len, d_embed)
+
+        # We need to gather along dim=2 (doc_len)
+        # max_idx is (b, seq_len, num_docs), we need to reshape for gather
+        max_idx_expanded = max_idx.unsqueeze(-1).expand(-1, -1, -1, self.d_embed) # (b, seq_len, num_docs, d_embed)
+        max_idx_expanded = max_idx_expanded.transpose(1, 2) # (b, num_docs, seq_len, d_embed)
+
+        # gathered: (b, num_docs, seq_len, d_embed)
+        best_tokens = torch.gather(D_expanded, 2, max_idx_expanded)
+
+        # best_tokens is (b, num_docs, seq_len, d_embed), transpose to (b, seq_len, num_docs, d_embed)
+        best_tokens = best_tokens.transpose(1, 2)
+
+        # Apply attention weights
+        # attn_weights: (b, seq_len, num_docs) -> (b, seq_len, num_docs, 1)
+        out = (best_tokens * attn_weights.unsqueeze(-1)).sum(dim=2) # (b, seq_len, d_embed)
+
+        return x + out
 
 # ==============================================================================
 # 6. MEMORY EDITING (MEMIT)
@@ -566,17 +609,7 @@ class SimplicialNN(nn.Module):
         h_shape = h.shape
         b, seq, d = h_shape
 
-        # Flatten batch and sequence for simplicial processing
-        h_flat = h.view(b * seq, d)
-
-        # Instead of padding/truncating, we can process each token globally
-        # or aggregate to the simplices. For a clean mathematical forward pass
-        # that doesn't ruin the shape, we project h directly using the weights,
-        # as the topological features (L) are usually spatial.
-
-        # We will use the Hodge Laplacian as a feature transform matrix for the feature dim
-        # rather than the spatial dim to preserve sequence length cleanly in this 1D LM setup.
-
+        # Retrieve Laplacians
         L_down = torch.zeros((n,n), device=h.device, dtype=torch.float32)
         if k > 0:
             B = self.complex.boundary_operator(k).to(h.device)
@@ -586,15 +619,36 @@ class SimplicialNN(nn.Module):
             B = self.complex.boundary_operator(k+1).to(h.device)
             L_up = torch.matmul(B, B.T)
 
-        # Get a scalar trace or norm from the laplacians to act as a topological feature weight
-        w_down = L_down.trace() / max(n, 1)
-        w_up = L_up.trace() / max(n, 1)
+        # Topological convolution expects spatial dimension of size `n`
+        # h is (b, seq, d). We interpolate it to (b, n, d)
 
-        out_down = w_down * torch.matmul(h, self.W_down)
-        out_up = w_up * torch.matmul(h, self.W_up)
-        out_skip = torch.matmul(h, self.W_skip)
+        # Interpolate expects (batch, channels, length) so we transpose
+        h_transposed = h.transpose(1, 2) # (b, d, seq)
 
-        out = out_down + out_up + out_skip
+        h_interp = F.interpolate(h_transposed, size=n, mode='linear', align_corners=False) # (b, d, n)
+        h_n = h_interp.transpose(1, 2) # (b, n, d)
+
+        # Apply Laplacians over the spatial dimension n
+        # h_n: (b, n, d), L_down: (n, n)
+        # out_down = L_down @ h_n @ W_down
+
+        # h_down: (b, n, d)
+        h_down = torch.matmul(L_down, h_n)
+        out_down = torch.matmul(h_down, self.W_down)
+
+        # h_up: (b, n, d)
+        h_up = torch.matmul(L_up, h_n)
+        out_up = torch.matmul(h_up, self.W_up)
+
+        out_skip = torch.matmul(h_n, self.W_skip)
+
+        out_n = out_down + out_up + out_skip
+
+        # Interpolate back to original sequence length
+        out_n_transposed = out_n.transpose(1, 2) # (b, d_hidden, n)
+        out_seq_transposed = F.interpolate(out_n_transposed, size=seq, mode='linear', align_corners=False) # (b, d_hidden, seq)
+        out = out_seq_transposed.transpose(1, 2) # (b, seq, d_hidden)
+
         return torch.relu(out)
 
 # ==============================================================================
@@ -615,12 +669,15 @@ class ReasoningStep:
         return asdict(self)
 
 class SequentialReasoner(nn.Module):
-    def __init__(self, d_model=32):
+    def __init__(self, d_model=32, num_steps=3):
         super().__init__()
         self.chain: List[ReasoningStep] = []
         self.step_counter = 0
         self.d_model = d_model
-        # Optional embedding logic for integration
+        self.num_steps = num_steps
+
+        # Iterative reasoning module replacing the static Linear layer
+        self.gru_cell = nn.GRUCell(d_model, d_model)
         self.reasoning_proj = nn.Linear(d_model, d_model)
 
     def assume(self, premise: str, confidence: float = 1.0) -> ReasoningStep:
@@ -642,8 +699,21 @@ class SequentialReasoner(nn.Module):
         return s
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # A simple placeholder pass to integrate it in the model architecture
-        return self.reasoning_proj(x)
+        """
+        Differentiable iterative reasoning over input representations.
+        x: (batch, seq_len, d_model)
+        """
+        b, seq_len, d_model = x.shape
+
+        # Reshape to treat sequence dimension as batch for the GRU cell
+        h = x.reshape(b * seq_len, d_model)
+
+        # Iterative updates representing sequential reasoning steps
+        for _ in range(self.num_steps):
+            h = self.gru_cell(h, h)
+
+        h = h.reshape(b, seq_len, d_model)
+        return self.reasoning_proj(h)
 
 # ==============================================================================
 # 9. PYTORCH CORE & TRAINING
